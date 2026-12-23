@@ -41,8 +41,21 @@ from dotenv import load_dotenv
 # ─────────────────────────────────────────────────────────────────────────────
 from signalwire import AgentBase, AgentServer
 from signalwire.core.function_result import SwaigFunctionResult
+from signalwire.core.semantic_gate import SemanticGate
 from signalwire.rest import RestClient
 from fastapi.responses import JSONResponse
+
+
+def spoken_result(response):
+    """A tool result after which the model must answer in words.
+
+    Without it the model may call another function straight after a result,
+    and some models chain on with nobody speaking: record a name, then a
+    party size and a date the guest never gave. back_to_back_functions(False)
+    sends the next request with tool_choice "none", so every result is
+    followed by speech and the next function waits for the guest.
+    """
+    return SwaigFunctionResult(response).back_to_back_functions(False)
 
 # Load environment variables from .env file (for local development)
 load_dotenv()
@@ -390,6 +403,10 @@ class ReservationAgent(AgentBase):
             route="/bobbystable"
         )
 
+        # Pinned so every demo in the fleet answers on the same model.
+        # Unset would mean the platform chooses, which can differ per call.
+        self.set_params({"ai_model": "gpt-6-luna"})
+
         self._setup_prompts()
         self._setup_contexts()
         self._setup_functions()
@@ -408,7 +425,8 @@ class ReservationAgent(AgentBase):
             "When collecting a new reservation, gather info in this order: "
             "1) Name, 2) Party size, 3) Date (convert 'tomorrow' etc to YYYY-MM-DD), "
             "4) Time slot, 5) Phone number, 6) Special requests. "
-            "Call each function as you collect each piece of info. "
+            "Call each function once the guest has given you that piece of info; "
+            "if they haven't, ask for it and wait for their answer. "
             "After special requests, the system will show confirmation."
         )
 
@@ -435,16 +453,20 @@ class ReservationAgent(AgentBase):
         # Greeting Context - Entry point
         # ─────────────────────────────────────────────────────────────────────
         greeting = contexts.add_context("greeting")
+        # The step's own functions move the call on, so valid_steps is empty:
+        # no next_step tool for the model to wander with. This step's tools
+        # used to sit on a second step that only the model's next_step could
+        # reach, which left this one with every function registered.
         greeting.add_step("welcome") \
             .set_text(
                 "Welcome to Bobby's Table! I can help you make a new reservation "
-                "or look up an existing one. What would you like to do?"
+                "or look up an existing one. What would you like to do? "
+                "Call start_new_reservation or lookup_reservation once the guest "
+                "has said which they want."
             ) \
             .set_step_criteria("Customer indicates their intent") \
-            .set_valid_steps(["next"])
-        greeting.add_step("ready") \
-            .set_text("How can I help you today?") \
-            .set_functions(["start_new_reservation", "lookup_reservation"])
+            .set_functions(["start_new_reservation", "lookup_reservation"]) \
+            .set_valid_steps([])
 
         # ─────────────────────────────────────────────────────────────────────
         # New Reservation Context - Collect all reservation details
@@ -463,23 +485,32 @@ class ReservationAgent(AgentBase):
                 "set_special_requests",
                 "check_availability",
                 "cancel_flow"
-            ])
+            ]) \
+            .set_valid_steps([])
 
         # ─────────────────────────────────────────────────────────────────────
         # Confirmation Context - Review and confirm
         # ─────────────────────────────────────────────────────────────────────
         confirm = contexts.add_context("confirmation")
         confirm.add_step("confirm") \
-            .set_text("Please review your reservation details.") \
-            .set_functions(["confirm_reservation", "cancel_flow"])
+            .set_text(
+                "Please review your reservation details. Call confirm_reservation "
+                "only after the guest says yes to the details you read back."
+            ) \
+            .set_functions(["confirm_reservation", "cancel_flow"]) \
+            .set_valid_steps([])
 
         # ─────────────────────────────────────────────────────────────────────
         # Manage Context - Lookup, modify, or cancel existing reservations
         # ─────────────────────────────────────────────────────────────────────
         manage = contexts.add_context("manage")
         manage.add_step("found") \
-            .set_text("I found your reservation. Would you like to modify or cancel it?") \
-            .set_functions(["modify_reservation", "cancel_existing_reservation", "cancel_flow"])
+            .set_text(
+                "I found your reservation. Would you like to modify or cancel it? "
+                "Change or cancel it only when the guest has asked you to."
+            ) \
+            .set_functions(["modify_reservation", "cancel_existing_reservation", "cancel_flow"]) \
+            .set_valid_steps([])
 
     def _setup_functions(self):
         """Define SWAIG functions for reservation workflow."""
@@ -493,7 +524,7 @@ class ReservationAgent(AgentBase):
         )
         def start_new_reservation(args: dict, raw_data: dict = None) -> SwaigFunctionResult:
             return (
-                SwaigFunctionResult("Wonderful! Let's get you a table. May I have the name for the reservation?")
+                spoken_result("Wonderful! Let's get you a table. May I have the name for the reservation?")
                 .swml_change_context("new_reservation")
                 .update_global_data({"pending_reservation": {}})
             )
@@ -525,7 +556,7 @@ class ReservationAgent(AgentBase):
             global_data["pending_reservation"] = pending
 
             return (
-                SwaigFunctionResult(f"Thank you, {name}. How many guests will be joining us?")
+                spoken_result(f"Thank you, {name}. How many guests will be joining us?")
                 .update_global_data(global_data)
             )
 
@@ -555,7 +586,7 @@ class ReservationAgent(AgentBase):
             pending = global_data.get("pending_reservation", {})
 
             if party_size > MAX_PARTY_SIZE:
-                return SwaigFunctionResult(
+                return spoken_result(
                     f"I'm sorry, we can only accommodate parties up to {MAX_PARTY_SIZE}. "
                     "For larger groups, please call us directly."
                 )
@@ -564,7 +595,7 @@ class ReservationAgent(AgentBase):
             global_data["pending_reservation"] = pending
 
             return (
-                SwaigFunctionResult(f"Party of {party_size}, got it. What date would you like to dine with us?")
+                spoken_result(f"Party of {party_size}, got it. What date would you like to dine with us?")
                 .update_global_data(global_data)
             )
 
@@ -603,7 +634,7 @@ class ReservationAgent(AgentBase):
 
             if not available_slots:
                 return (
-                    SwaigFunctionResult(
+                    spoken_result(
                         f"I'm sorry, we're fully booked on {date}. Would you like to try a different date?"
                     )
                     .update_global_data(global_data)
@@ -611,7 +642,7 @@ class ReservationAgent(AgentBase):
 
             slots_display = ", ".join(available_slots)
             return (
-                SwaigFunctionResult(
+                spoken_result(
                     f"We have availability on {date}. "
                     f"Available times are: {slots_display}. What time would you prefer?"
                 )
@@ -644,7 +675,7 @@ class ReservationAgent(AgentBase):
             date = pending.get("date", "")
 
             if time_slot not in TIME_SLOTS:
-                return SwaigFunctionResult(
+                return spoken_result(
                     f"I'm sorry, that's not a valid time slot. "
                     f"We have openings at: {', '.join(TIME_SLOTS)}."
                 )
@@ -654,12 +685,12 @@ class ReservationAgent(AgentBase):
                 # Find alternative times
                 alternatives = [s for s in TIME_SLOTS if get_slot_availability(date, s)["available"]]
                 if alternatives:
-                    return SwaigFunctionResult(
+                    return spoken_result(
                         f"I'm sorry, {time_slot} is fully booked. "
                         f"We have availability at: {', '.join(alternatives)}. Would you like one of those?"
                     )
                 else:
-                    return SwaigFunctionResult(
+                    return spoken_result(
                         f"I'm sorry, we're fully booked on {date}. Would you like to try a different date?"
                     )
 
@@ -667,7 +698,7 @@ class ReservationAgent(AgentBase):
             global_data["pending_reservation"] = pending
 
             return (
-                SwaigFunctionResult(f"Great, {time_slot} is available! May I have a phone number for the reservation?")
+                spoken_result(f"Great, {time_slot} is available! May I have a phone number for the reservation?")
                 .update_global_data(global_data)
             )
 
@@ -698,7 +729,7 @@ class ReservationAgent(AgentBase):
             global_data["pending_reservation"] = pending
 
             return (
-                SwaigFunctionResult(
+                spoken_result(
                     "Perfect! Any special requests or occasions we should know about? "
                     "For example, a birthday, anniversary, dietary restrictions, or seating preferences?"
                 )
@@ -748,7 +779,7 @@ class ReservationAgent(AgentBase):
             summary += " Is this correct?"
 
             return (
-                SwaigFunctionResult(summary)
+                spoken_result(summary)
                 .swml_change_context("confirmation")
                 .update_global_data(global_data)
             )
@@ -782,11 +813,11 @@ class ReservationAgent(AgentBase):
             if time_slot:
                 avail = get_slot_availability(date, time_slot)
                 if avail["available"]:
-                    return SwaigFunctionResult(
+                    return spoken_result(
                         f"Yes, {time_slot} on {date} is available with {avail['remaining']} spots remaining."
                     )
                 else:
-                    return SwaigFunctionResult(
+                    return spoken_result(
                         f"I'm sorry, {time_slot} on {date} is fully booked."
                     )
             else:
@@ -797,11 +828,11 @@ class ReservationAgent(AgentBase):
                         available_slots.append(f"{slot} ({avail['remaining']} spots)")
 
                 if available_slots:
-                    return SwaigFunctionResult(
+                    return spoken_result(
                         f"On {date}, we have availability at: {', '.join(available_slots)}."
                     )
                 else:
-                    return SwaigFunctionResult(
+                    return spoken_result(
                         f"I'm sorry, we're fully booked on {date}."
                     )
 
@@ -810,7 +841,23 @@ class ReservationAgent(AgentBase):
         # ─────────────────────────────────────────────────────────────────────
         @self.tool(
             name="confirm_reservation",
-            description="Finalize and confirm the reservation."
+            description="Finalize and confirm the reservation.",
+            # Confirming books the table. A decision model checks, before the
+            # platform runs it, that the guest said yes to the details the
+            # agent read back, not just that the details are filled in.
+            gates=[SemanticGate(
+                "In `conversation`, did the guest's most recent turn say yes "
+                "when the agent had just read back the reservation details and "
+                "asked whether they're correct, or otherwise ask to confirm "
+                "the booking?",
+                threshold=0.8,
+                on_fail=spoken_result(
+                    "confirm_reservation was not run: the guest hasn't agreed to the details."
+                ),
+                true_means="The guest agreed to the read-back or asked to confirm the booking.",
+                false_means="The guest hasn't heard or answered the read-back, asked for a change, or said no.",
+                id="guest_confirmed_details",
+            )],
         )
         def confirm_reservation(args: dict, raw_data: dict = None) -> SwaigFunctionResult:
             raw_data = raw_data or {}
@@ -821,14 +868,14 @@ class ReservationAgent(AgentBase):
             required = ["name", "party_size", "date", "time", "phone"]
             missing = [f for f in required if not pending.get(f)]
             if missing:
-                return SwaigFunctionResult(
+                return spoken_result(
                     f"I'm missing some information: {', '.join(missing)}. Let's go back and complete those."
                 )
 
             # Check availability one more time
             avail = get_slot_availability(pending["date"], pending["time"])
             if not avail["available"]:
-                return SwaigFunctionResult(
+                return spoken_result(
                     "I'm sorry, that time slot was just taken. Let me check what else is available."
                 )
 
@@ -856,7 +903,7 @@ class ReservationAgent(AgentBase):
 
             # Use say_digits for TTS-friendly pronunciation
             spoken_number = say_digits(confirmation_number)
-            result = SwaigFunctionResult(
+            result = spoken_result(
                 f"Your reservation is confirmed! "
                 f"{pending['name']}, party of {pending['party_size']}, "
                 f"on {pending['date']} at {pending['time']}. "
@@ -901,7 +948,7 @@ class ReservationAgent(AgentBase):
 
             if not phone and not name:
                 return (
-                    SwaigFunctionResult(
+                    spoken_result(
                         "I can look up your reservation by phone number or name. Which would you like to provide?"
                     )
                     .swml_change_context("manage")
@@ -918,7 +965,7 @@ class ReservationAgent(AgentBase):
                     matches.append(res)
 
             if not matches:
-                return SwaigFunctionResult(
+                return spoken_result(
                     "I couldn't find a reservation with that information. "
                     "Would you like to try different details or make a new reservation?"
                 )
@@ -927,7 +974,7 @@ class ReservationAgent(AgentBase):
                 res = matches[0]
                 global_data["found_reservation_id"] = res["id"]
                 return (
-                    SwaigFunctionResult(
+                    spoken_result(
                         f"I found your reservation: {res['name']}, party of {res['party_size']}, "
                         f"on {res['date']} at {res['time']}. "
                         "Would you like to modify or cancel this reservation?"
@@ -941,7 +988,7 @@ class ReservationAgent(AgentBase):
                 f"{r['name']} on {r['date']} at {r['time']}"
                 for r in matches[:3]
             )
-            return SwaigFunctionResult(
+            return spoken_result(
                 f"I found multiple reservations: {res_list}. "
                 "Could you provide more details to help me find the right one?"
             )
@@ -969,7 +1016,7 @@ class ReservationAgent(AgentBase):
             res_id = global_data.get("found_reservation_id")
 
             if not res_id or res_id not in RESERVATIONS:
-                return SwaigFunctionResult(
+                return spoken_result(
                     "I need to look up your reservation first. "
                     "Can you provide your phone number or name?"
                 )
@@ -986,7 +1033,7 @@ class ReservationAgent(AgentBase):
                 # Check new slot availability
                 avail = get_slot_availability(new_date, new_time)
                 if not avail["available"]:
-                    return SwaigFunctionResult(
+                    return spoken_result(
                         f"I'm sorry, {new_time} on {new_date} is not available. "
                         "Would you like to try a different time?"
                     )
@@ -1001,7 +1048,7 @@ class ReservationAgent(AgentBase):
             if "special_requests" in args:
                 res["special_requests"] = args["special_requests"]
 
-            result = SwaigFunctionResult(
+            result = spoken_result(
                 f"Your reservation has been updated: {res['name']}, party of {res['party_size']}, "
                 f"on {res['date']} at {res['time']}. Is there anything else?"
             )
@@ -1024,7 +1071,7 @@ class ReservationAgent(AgentBase):
             res_id = global_data.get("found_reservation_id")
 
             if not res_id or res_id not in RESERVATIONS:
-                return SwaigFunctionResult(
+                return spoken_result(
                     "I need to look up your reservation first. "
                     "Can you provide your phone number or name?"
                 )
@@ -1035,7 +1082,7 @@ class ReservationAgent(AgentBase):
 
             global_data["found_reservation_id"] = None
 
-            result = SwaigFunctionResult(
+            result = spoken_result(
                 f"Your reservation for {res['name']} on {res['date']} at {res['time']} "
                 "has been cancelled. Is there anything else I can help with?"
             )
@@ -1056,7 +1103,7 @@ class ReservationAgent(AgentBase):
         )
         def cancel_flow(args: dict, raw_data: dict = None) -> SwaigFunctionResult:
             return (
-                SwaigFunctionResult(
+                spoken_result(
                     "No problem! Is there anything else I can help you with?"
                 )
                 .swml_change_context("greeting")
