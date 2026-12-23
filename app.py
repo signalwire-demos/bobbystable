@@ -41,6 +41,7 @@ from dotenv import load_dotenv
 # ─────────────────────────────────────────────────────────────────────────────
 from signalwire import AgentBase, AgentServer
 from signalwire.core.function_result import SwaigFunctionResult
+from signalwire.core.semantic_gate import SemanticGate
 from signalwire.rest import RestClient
 from fastapi.responses import JSONResponse
 
@@ -840,7 +841,23 @@ class ReservationAgent(AgentBase):
         # ─────────────────────────────────────────────────────────────────────
         @self.tool(
             name="confirm_reservation",
-            description="Finalize and confirm the reservation."
+            description="Finalize and confirm the reservation.",
+            # Confirming books the table. A decision model checks, before the
+            # platform runs it, that the guest said yes to the details the
+            # agent read back, not just that the details are filled in.
+            gates=[SemanticGate(
+                "In `conversation`, did the guest's most recent turn say yes "
+                "when the agent had just read back the reservation details and "
+                "asked whether they're correct, or otherwise ask to confirm "
+                "the booking?",
+                threshold=0.8,
+                on_fail=spoken_result(
+                    "confirm_reservation was not run: the guest hasn't agreed to the details."
+                ),
+                true_means="The guest agreed to the read-back or asked to confirm the booking.",
+                false_means="The guest hasn't heard or answered the read-back, asked for a change, or said no.",
+                id="guest_confirmed_details",
+            )],
         )
         def confirm_reservation(args: dict, raw_data: dict = None) -> SwaigFunctionResult:
             raw_data = raw_data or {}
