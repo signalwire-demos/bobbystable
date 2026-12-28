@@ -198,8 +198,8 @@ def slot_in_words(raw_data):
     """The one slot the guest's latest turn names as a time ("at seven",
     "seven PM", "7 o'clock"), or None. "For seven people" is not a time."""
     turns = latest_turns(raw_data)
-    if turns is None or re.search(r"\b(or|either|maybe)\b", turns[0]):
-        return None   # "at 6 or 7" hasn't chosen yet
+    if turns is None or re.search(r"\b(or|either|maybe)\b", turns[0]) or off_hour_said(raw_data):
+        return None   # "at 6 or 7" hasn't chosen yet; "seven thirty" isn't a slot
     found = set()
     for slot in TIME_SLOTS:
         h = int(slot.split(":")[0]) - 12
@@ -208,6 +208,67 @@ def slot_in_words(raw_data):
         if re.search(r"\bat %s\b|\b%s(?::00)? ?(?:p\.?m\.?|pm|o'?clock)\b" % (n, n), turns[0]):
             found.add(slot)
     return found.pop() if len(found) == 1 else None
+
+
+_MINUTES = r"(?:thirty|fifteen|forty[- ]?five|forty|twenty|ten|45|30|15|:\d\d)"
+
+
+def off_hour_said(raw_data):
+    """The hour, when the guest asked for a time that isn't on the hour
+    ("seven thirty", "7:30", "half past seven"), or None. Tables are only
+    seated on the hour; "seven thirty" was booked as 7 PM without a word."""
+    turns = latest_turns(raw_data)
+    if turns is None:
+        return None
+    for h in range(5, 10):
+        word = [k for k, v in _NUMBER_WORDS.items() if v == h][0]
+        n = r"(?:%d|%s)" % (h, word)
+        if re.search(r"\b%s ?%s\b|\bhalf past %s\b|\bquarter (?:past|to|after) %s\b"
+                     % (n, _MINUTES.replace(":\\d\\d", ":(?!00)\\d\\d"), n, n), turns[0]) \
+                and not re.search(r"\b%s:00\b" % h, turns[0]):
+            return h
+    return None
+
+
+def on_the_hour(h):
+    """What to say when the guest asked for a time between two slots."""
+    near = [f"{x} PM" for x in (h, h + 1) if f"{x + 12}:00" in TIME_SLOTS]
+    return ("We seat on the hour, from 5 to 9 PM. Would "
+            + " or ".join(near) + " work for you?")
+
+
+def read_back(text):
+    """Speak a read-back word for word with the say action and wait for the
+    guest. The model reworded it ("+12179126229" for the spoken digits) when
+    it was a response to retell. Chaining is set back to free here; the next
+    spoken_result turns it off again."""
+    return (SwaigFunctionResult(
+                tool_result=f'Said to the guest, word for word: "{text}"',
+                tool_prompt="Wait for the guest's answer. Do not repeat or reword it.")
+            .back_to_back_functions("forever")
+            .say(text)
+            .wait_for_user(True))
+
+
+def summary_text(pending):
+    """The read-back of a complete pending reservation."""
+    text = (f"Let me confirm your reservation: {pending['name']}, party of "
+            f"{pending['party_size']}, on {spoken_date(pending['date'])} at "
+            f"{spoken_time(pending['time'])}. Phone: {spoken_phone(pending['phone'])}.")
+    if pending.get("special_requests"):
+        text += f" Special requests: {pending['special_requests'].rstrip('.')}."
+    return text + " Is this correct?"
+
+
+def reread_if_complete(pending, global_data):
+    """After a change once everything has been collected (special requests
+    reached), read the whole reservation back again for a fresh yes, instead
+    of asking the next question in the collection order."""
+    if "special_requests" in pending and first_missing(pending)[0] is None:
+        return (read_back(summary_text(pending))
+                .update_global_data(global_data)
+                .swml_change_context("confirmation"))
+    return None
 
 
 def said_slot(slot, raw_data):
@@ -624,9 +685,12 @@ class ReservationAgent(AgentBase):
         confirm.add_step("confirm") \
             .set_text(
                 "Please review your reservation details. Call confirm_reservation "
-                "only after the guest says yes to the details you read back."
+                "only after the guest says yes to the details you read back. "
+                "If they want to change something, call the matching set_ function."
             ) \
-            .set_functions(["confirm_reservation", "cancel_flow"]) \
+            .set_functions(["confirm_reservation", "set_reservation_name", "set_party_size",
+                            "set_reservation_date", "set_reservation_time", "set_phone_number",
+                            "set_special_requests", "check_availability", "cancel_flow"]) \
             .set_valid_steps([])
 
         # ─────────────────────────────────────────────────────────────────────
@@ -689,6 +753,9 @@ class ReservationAgent(AgentBase):
 
             pending["name"] = name
             global_data["pending_reservation"] = pending
+            again = reread_if_complete(pending, global_data)
+            if again:
+                return again
 
             return (
                 spoken_result(f"Thank you, {name}. How many guests will be joining us?")
@@ -728,6 +795,9 @@ class ReservationAgent(AgentBase):
 
             pending["party_size"] = party_size
             global_data["pending_reservation"] = pending
+            again = reread_if_complete(pending, global_data)
+            if again:
+                return again
 
             return (
                 spoken_result(f"Party of {party_size}, got it. What date would you like to dine with us?")
@@ -769,12 +839,27 @@ class ReservationAgent(AgentBase):
             pending["date"] = date
             global_data["pending_reservation"] = pending
 
+            h = off_hour_said(raw_data)
+            if h:
+                return spoken_result(on_the_hour(h)).update_global_data(global_data)
+
+            # A new date after everything was collected: the time must still
+            # be open that day, then read it all back.
+            if pending.get("time") and not get_slot_availability(date, pending["time"])["available"]:
+                pending.pop("time")
+            again = reread_if_complete(pending, global_data)
+            if again:
+                return again
+
             # "Today at seven": record the time too, if the guest said it and
             # it's open, instead of asking for a time they already gave.
             slot = args.get("time") or slot_in_words(raw_data)
             if slot in TIME_SLOTS and said_slot(slot, raw_data) \
                     and get_slot_availability(date, slot)["available"]:
                 pending["time"] = slot
+                again = reread_if_complete(pending, global_data)
+                if again:
+                    return again
                 return (
                     spoken_result(
                         f"{spoken_date(date)} at {spoken_time(slot)} is available. "
@@ -833,6 +918,10 @@ class ReservationAgent(AgentBase):
             if not date:
                 return spoken_result("What date would you like to dine with us?")
 
+            h = off_hour_said(raw_data)
+            if h:
+                return spoken_result(on_the_hour(h))
+
             if time_slot not in TIME_SLOTS:
                 return spoken_result(
                     f"I'm sorry, that's not a valid time slot. "
@@ -855,6 +944,9 @@ class ReservationAgent(AgentBase):
 
             pending["time"] = time_slot
             global_data["pending_reservation"] = pending
+            again = reread_if_complete(pending, global_data)
+            if again:
+                return again
 
             return (
                 spoken_result(f"Great, {spoken_time(time_slot)} is available! "
@@ -893,6 +985,9 @@ class ReservationAgent(AgentBase):
 
             pending["phone"] = phone
             global_data["pending_reservation"] = pending
+            again = reread_if_complete(pending, global_data)
+            if again:
+                return again
 
             return (
                 spoken_result(
@@ -934,20 +1029,8 @@ class ReservationAgent(AgentBase):
             if field:
                 return spoken_result(question).update_global_data(global_data)
 
-            name = pending["name"]
-            party_size = pending["party_size"]
-            summary = (
-                f"Let me confirm your reservation: "
-                f"{name}, party of {party_size}, on {spoken_date(pending['date'])} "
-                f"at {spoken_time(pending['time'])}. "
-                f"Phone: {spoken_phone(pending['phone'])}."
-            )
-            if requests:
-                summary += f" Special requests: {requests.rstrip('.')}."
-            summary += " Is this correct?"
-
             return (
-                spoken_result(summary)
+                read_back(summary_text(pending))
                 .swml_change_context("confirmation")
                 .update_global_data(global_data)
             )
@@ -987,6 +1070,9 @@ class ReservationAgent(AgentBase):
                 # came through as a check, not set_reservation_time, and the
                 # time was never recorded. If they named this time for the
                 # date being booked, record it.
+                h = off_hour_said(raw_data)
+                if h and isinstance(pending, dict):
+                    return spoken_result(on_the_hour(h))
                 if (avail["available"] and isinstance(pending, dict) and pending.get("date") == date
                         and not pending.get("time") and said_slot(time_slot, raw_data)):
                     pending["time"] = time_slot
@@ -1096,11 +1182,13 @@ class ReservationAgent(AgentBase):
 
             # Use say_digits for TTS-friendly pronunciation
             spoken_number = say_digits(confirmation_number)
-            result = spoken_result(
+            # Word for word, so the confirmation number is read digit by digit.
+            result = read_back(
                 f"Your reservation is confirmed! "
                 f"{pending['name']}, party of {pending['party_size']}, "
                 f"on {spoken_date(pending['date'])} at {spoken_time(pending['time'])}. "
-                f"Your confirmation number is {spoken_number}. We look forward to seeing you!"
+                f"Your confirmation number is {spoken_number}. We look forward to seeing you! "
+                "Is there anything else I can help with?"
             )
             result.update_global_data(global_data)
 
