@@ -32,7 +32,8 @@ import logging
 import threading
 import warnings
 import random
-from datetime import datetime
+import re
+from datetime import datetime, date as _date, timedelta
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -94,6 +95,127 @@ AVAILABILITY = {}
 TIME_SLOTS = ["17:00", "18:00", "19:00", "20:00", "21:00"]  # 5pm-9pm
 MAX_PER_SLOT = 5  # Maximum reservations per time slot
 MAX_PARTY_SIZE = 20
+MAX_DAYS_AHEAD = 365
+
+# What each required field is called and how to ask for it, in the order
+# they are collected.
+REQUIRED_FIELDS = [
+    ("name", "May I have the name for the reservation?"),
+    ("party_size", "How many guests will be joining you?"),
+    ("date", "What date would you like to dine with us?"),
+    ("time", "What time would you like? We seat at 5, 6, 7, 8 and 9 PM."),
+    ("phone", "May I have a phone number for the reservation, including the area code?"),
+]
+
+_NUMBER_WORDS = {w: i for i, w in enumerate(
+    "zero one two three four five six seven eight nine ten eleven twelve".split())}
+
+
+def latest_turns(raw_data):
+    """(guest's latest turn, the agent's turn just before it), lowercased,
+    from the transcript sent with swaig_post_conversation. None without one."""
+    log = (raw_data or {}).get("call_log") or []
+    caller = before = None
+    for entry in reversed(log):
+        role, content = entry.get("role"), entry.get("content")
+        if not isinstance(content, str) or not content.strip():
+            continue
+        if caller is None:
+            if role == "user":
+                caller = content.lower()
+            continue
+        if role == "assistant":
+            before = content.lower()
+            break
+    return None if caller is None else (caller, before or "")
+
+
+def guest_said(pattern, raw_data):
+    """Whether the guest's latest turn matches `pattern`. True when there is
+    no transcript to check, so the check never blocks for lack of data."""
+    turns = latest_turns(raw_data)
+    return True if turns is None else bool(re.search(pattern, turns[0]))
+
+
+def first_missing(pending):
+    """The first required field not filled in yet, with its question."""
+    for field, question in REQUIRED_FIELDS:
+        if not pending.get(field):
+            return field, question
+    return None, None
+
+
+def spoken_date(iso):
+    """2026-12-28 -> "Monday, December 28"; anything else unchanged."""
+    try:
+        d = datetime.strptime(iso, "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return iso
+    return f"{d:%A}, {d:%B} {d.day}"
+
+
+def spoken_time(slot):
+    """19:00 -> "7 PM"."""
+    try:
+        h = int(slot.split(":")[0])
+    except (AttributeError, ValueError):
+        return slot
+    return f"{h - 12 if h > 12 else h} {'PM' if h >= 12 else 'AM'}"
+
+
+def spoken_phone(e164):
+    """+15551234567 -> "5 5 5, 1 2 3, 4 5 6 7"."""
+    d = re.sub(r"\D", "", e164 or "")[-10:]
+    if len(d) != 10:
+        return e164
+    return ", ".join(" ".join(part) for part in (d[:3], d[3:6], d[6:]))
+
+
+def normalize_phone(raw):
+    """A US number as +1 and ten digits, or None when it isn't one (the
+    guest said seven digits, for example)."""
+    d = re.sub(r"\D", "", raw or "")
+    if len(d) == 11 and d.startswith("1"):
+        d = d[1:]
+    return "+1" + d if len(d) == 10 else None
+
+
+def date_problem(iso):
+    """Why a reservation date can't be used, or None when it can."""
+    try:
+        d = datetime.strptime(iso, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return "I didn't catch the date. What day would you like to come in?"
+    today = _date.today()
+    if d < today - timedelta(days=1):   # a day's slack for time zones
+        return f"{spoken_date(iso)} has already passed. What date would you like instead?"
+    if d > today + timedelta(days=MAX_DAYS_AHEAD):
+        return "We take reservations up to a year ahead. What date would you like?"
+    return None
+
+
+def slot_in_words(raw_data):
+    """The one slot the guest's latest turn names as a time ("at seven",
+    "seven PM", "7 o'clock"), or None. "For seven people" is not a time."""
+    turns = latest_turns(raw_data)
+    if turns is None or re.search(r"\b(or|either|maybe)\b", turns[0]):
+        return None   # "at 6 or 7" hasn't chosen yet
+    found = set()
+    for slot in TIME_SLOTS:
+        h = int(slot.split(":")[0]) - 12
+        word = [k for k, v in _NUMBER_WORDS.items() if v == h][0]
+        n = r"(?:%d|%s)" % (h, word)
+        if re.search(r"\bat %s\b|\b%s(?::00)? ?(?:p\.?m\.?|pm|o'?clock)\b" % (n, n), turns[0]):
+            found.add(slot)
+    return found.pop() if len(found) == 1 else None
+
+
+def said_slot(slot, raw_data):
+    """Whether the guest's latest turn names this slot's hour ("seven",
+    "7 PM", "19:00"). True when there is no transcript."""
+    h = int(slot.split(":")[0])
+    words = {str(h), str(h - 12), [k for k, v in _NUMBER_WORDS.items() if v == h - 12][0]}
+    return guest_said(r"\b(%s)\b" % "|".join(sorted(words, key=len, reverse=True)), raw_data)
 
 
 def generate_confirmation_number():
@@ -407,7 +529,12 @@ class ReservationAgent(AgentBase):
 
         # Pinned so every demo in the fleet answers on the same model.
         # Unset would mean the platform chooses, which can differ per call.
-        self.set_params({"ai_model": "gpt-6-luna"})
+        self.set_params({
+            "ai_model": "gpt-6-luna",
+            # The transcript on every tool request, so handlers can check
+            # what the guest actually said (cancelling, the time they chose).
+            "swaig_post_conversation": True,
+        })
 
         self._setup_prompts()
         self._setup_contexts()
@@ -511,7 +638,8 @@ class ReservationAgent(AgentBase):
                 "I found your reservation. Would you like to modify or cancel it? "
                 "Change or cancel it only when the guest has asked you to."
             ) \
-            .set_functions(["modify_reservation", "cancel_existing_reservation", "cancel_flow"]) \
+            .set_functions(["modify_reservation", "cancel_existing_reservation",
+                            "lookup_reservation", "cancel_flow"]) \
             .set_valid_steps([])
 
     def _setup_functions(self):
@@ -553,6 +681,11 @@ class ReservationAgent(AgentBase):
             raw_data = raw_data or {}
             global_data = raw_data.get("global_data", {})
             pending = global_data.get("pending_reservation", {})
+
+            # The model sometimes fills a name the guest never gave ("Guest").
+            words = [w for w in re.findall(r"[a-z']+", name.lower()) if len(w) > 1]
+            if not words or not guest_said(r"\b(%s)\b" % "|".join(map(re.escape, words)), raw_data):
+                return spoken_result("May I have the name for the reservation?")
 
             pending["name"] = name
             global_data["pending_reservation"] = pending
@@ -613,6 +746,11 @@ class ReservationAgent(AgentBase):
                     "date": {
                         "type": "string",
                         "description": "The date in YYYY-MM-DD format (e.g., 2025-01-15). Convert 'tomorrow' to actual date."
+                    },
+                    "time": {
+                        "type": "string",
+                        "description": "Only if the guest gave a time in the same breath ('today at 7'): the slot in 24h format.",
+                        "enum": TIME_SLOTS
                     }
                 },
                 "required": ["date"]
@@ -624,8 +762,25 @@ class ReservationAgent(AgentBase):
             global_data = raw_data.get("global_data", {})
             pending = global_data.get("pending_reservation", {})
 
+            problem = date_problem(date)
+            if problem:
+                return spoken_result(problem)
+
             pending["date"] = date
             global_data["pending_reservation"] = pending
+
+            # "Today at seven": record the time too, if the guest said it and
+            # it's open, instead of asking for a time they already gave.
+            slot = args.get("time") or slot_in_words(raw_data)
+            if slot in TIME_SLOTS and said_slot(slot, raw_data) \
+                    and get_slot_availability(date, slot)["available"]:
+                pending["time"] = slot
+                return (
+                    spoken_result(
+                        f"{spoken_date(date)} at {spoken_time(slot)} is available. "
+                        "May I have a phone number for the reservation, including the area code?")
+                    .update_global_data(global_data)
+                )
 
             # Check overall availability for the date
             available_slots = []
@@ -642,10 +797,10 @@ class ReservationAgent(AgentBase):
                     .update_global_data(global_data)
                 )
 
-            slots_display = ", ".join(available_slots)
+            slots_display = ", ".join(spoken_time(s) for s in available_slots)
             return (
                 spoken_result(
-                    f"We have availability on {date}. "
+                    f"We have availability on {spoken_date(date)}. "
                     f"Available times are: {slots_display}. What time would you prefer?"
                 )
                 .update_global_data(global_data)
@@ -675,6 +830,8 @@ class ReservationAgent(AgentBase):
             global_data = raw_data.get("global_data", {})
             pending = global_data.get("pending_reservation", {})
             date = pending.get("date", "")
+            if not date:
+                return spoken_result("What date would you like to dine with us?")
 
             if time_slot not in TIME_SLOTS:
                 return spoken_result(
@@ -700,7 +857,8 @@ class ReservationAgent(AgentBase):
             global_data["pending_reservation"] = pending
 
             return (
-                spoken_result(f"Great, {time_slot} is available! May I have a phone number for the reservation?")
+                spoken_result(f"Great, {spoken_time(time_slot)} is available! "
+                              "May I have a phone number for the reservation, including the area code?")
                 .update_global_data(global_data)
             )
 
@@ -722,10 +880,16 @@ class ReservationAgent(AgentBase):
             }
         )
         def set_phone_number(args: dict, raw_data: dict = None) -> SwaigFunctionResult:
-            phone = args.get("phone", "")
             raw_data = raw_data or {}
             global_data = raw_data.get("global_data", {})
             pending = global_data.get("pending_reservation", {})
+
+            # "8675309" was stored as +18675309: seven digits isn't a number
+            # anyone can call back. Ask for the area code instead.
+            phone = normalize_phone(args.get("phone", ""))
+            if not phone:
+                return spoken_result(
+                    "Could I get the full ten-digit number, including the area code?")
 
             pending["phone"] = phone
             global_data["pending_reservation"] = pending
@@ -764,20 +928,22 @@ class ReservationAgent(AgentBase):
             pending["special_requests"] = requests if requests else ""
             global_data["pending_reservation"] = pending
 
-            # Build confirmation summary
-            name = pending.get("name", "Guest")
-            party_size = pending.get("party_size", 0)
-            date = pending.get("date", "")
-            time_slot = pending.get("time", "")
-            phone = pending.get("phone", "")
+            # A missing field used to go to confirmation anyway ("on December
+            # 28 at ."), where nothing can fill it in. Ask for it here.
+            field, question = first_missing(pending)
+            if field:
+                return spoken_result(question).update_global_data(global_data)
 
+            name = pending["name"]
+            party_size = pending["party_size"]
             summary = (
                 f"Let me confirm your reservation: "
-                f"{name}, party of {party_size}, on {date} at {time_slot}. "
-                f"Phone: {phone}."
+                f"{name}, party of {party_size}, on {spoken_date(pending['date'])} "
+                f"at {spoken_time(pending['time'])}. "
+                f"Phone: {spoken_phone(pending['phone'])}."
             )
             if requests:
-                summary += f" Special requests: {requests}."
+                summary += f" Special requests: {requests.rstrip('.')}."
             summary += " Is this correct?"
 
             return (
@@ -811,12 +977,29 @@ class ReservationAgent(AgentBase):
         def check_availability(args: dict, raw_data: dict = None) -> SwaigFunctionResult:
             date = args.get("date", "")
             time_slot = args.get("time")
+            raw_data = raw_data or {}
+            global_data = raw_data.get("global_data", {})
+            pending = global_data.get("pending_reservation")
 
             if time_slot:
                 avail = get_slot_availability(date, time_slot)
+                # While booking, a guest answering "what time?" with "seven"
+                # came through as a check, not set_reservation_time, and the
+                # time was never recorded. If they named this time for the
+                # date being booked, record it.
+                if (avail["available"] and isinstance(pending, dict) and pending.get("date") == date
+                        and not pending.get("time") and said_slot(time_slot, raw_data)):
+                    pending["time"] = time_slot
+                    global_data["pending_reservation"] = pending
+                    return (
+                        spoken_result(
+                            f"{spoken_time(time_slot)} on {spoken_date(date)} is available. "
+                            "May I have a phone number for the reservation, including the area code?")
+                        .update_global_data(global_data)
+                    )
                 if avail["available"]:
                     return spoken_result(
-                        f"Yes, {time_slot} on {date} is available with {avail['remaining']} spots remaining."
+                        f"Yes, {spoken_time(time_slot)} on {spoken_date(date)} is available."
                     )
                 else:
                     return spoken_result(
@@ -867,18 +1050,26 @@ class ReservationAgent(AgentBase):
             pending = global_data.get("pending_reservation", {})
 
             # Validate required fields
-            required = ["name", "party_size", "date", "time", "phone"]
-            missing = [f for f in required if not pending.get(f)]
-            if missing:
-                return spoken_result(
-                    f"I'm missing some information: {', '.join(missing)}. Let's go back and complete those."
-                )
+            # Missing something: go back to collecting it. This step has no
+            # tool that can fill it in, so staying here left the call stuck.
+            field, question = first_missing(pending)
+            if field:
+                return spoken_result(question).swml_change_context("new_reservation")
 
             # Check availability one more time
             avail = get_slot_availability(pending["date"], pending["time"])
             if not avail["available"]:
-                return spoken_result(
-                    "I'm sorry, that time slot was just taken. Let me check what else is available."
+                pending.pop("time", None)
+                global_data["pending_reservation"] = pending
+                others = [spoken_time(t) for t in TIME_SLOTS
+                          if get_slot_availability(pending["date"], t)["available"]]
+                return (
+                    spoken_result(
+                        "I'm sorry, that time was just taken. "
+                        + (f"We still have {', '.join(others)}. Which would you like?" if others
+                           else "We're now full that day. Would you like a different date?"))
+                    .update_global_data(global_data)
+                    .swml_change_context("new_reservation")
                 )
 
             # Create the reservation
@@ -908,7 +1099,7 @@ class ReservationAgent(AgentBase):
             result = spoken_result(
                 f"Your reservation is confirmed! "
                 f"{pending['name']}, party of {pending['party_size']}, "
-                f"on {pending['date']} at {pending['time']}. "
+                f"on {spoken_date(pending['date'])} at {spoken_time(pending['time'])}. "
                 f"Your confirmation number is {spoken_number}. We look forward to seeing you!"
             )
             result.update_global_data(global_data)
@@ -948,22 +1139,24 @@ class ReservationAgent(AgentBase):
             raw_data = raw_data or {}
             global_data = raw_data.get("global_data", {})
 
+            # Ask, and stay here: the manage step used to be entered with
+            # nothing found, and it has no tool to search with.
             if not phone and not name:
-                return (
-                    spoken_result(
-                        "I can look up your reservation by phone number or name. Which would you like to provide?"
-                    )
-                    .swml_change_context("manage")
+                return spoken_result(
+                    "I can look up your reservation by phone number or name. Which would you like to provide?"
                 )
 
-            # Search for matching reservations
+            # Phone by its last ten digits, whatever the formatting; name by
+            # whole words, so "Al" doesn't find "Alice".
+            digits = re.sub(r"\D", "", phone)[-10:]
+            words = set(re.findall(r"[a-z']+", name.lower()))
             matches = []
             for res_id, res in RESERVATIONS.items():
                 if res["status"] != "confirmed":
                     continue
-                if phone and phone in res.get("phone", ""):
+                if len(digits) >= 7 and re.sub(r"\D", "", res.get("phone", "")).endswith(digits):
                     matches.append(res)
-                elif name and name.lower() in res.get("name", "").lower():
+                elif words and words <= set(re.findall(r"[a-z']+", res.get("name", "").lower())):
                     matches.append(res)
 
             if not matches:
@@ -978,7 +1171,7 @@ class ReservationAgent(AgentBase):
                 return (
                     spoken_result(
                         f"I found your reservation: {res['name']}, party of {res['party_size']}, "
-                        f"on {res['date']} at {res['time']}. "
+                        f"on {spoken_date(res['date'])} at {spoken_time(res['time'])}. "
                         "Would you like to modify or cancel this reservation?"
                     )
                     .swml_change_context("manage")
@@ -987,7 +1180,7 @@ class ReservationAgent(AgentBase):
 
             # Multiple matches
             res_list = "; ".join(
-                f"{r['name']} on {r['date']} at {r['time']}"
+                f"{r['name']} on {spoken_date(r['date'])} at {spoken_time(r['time'])}"
                 for r in matches[:3]
             )
             return spoken_result(
@@ -1028,15 +1221,23 @@ class ReservationAgent(AgentBase):
             old_time = res["time"]
 
             # Check if date/time is changing
-            new_date = args.get("date", old_date)
-            new_time = args.get("time", old_time)
+            new_date = args.get("date") or old_date
+            new_time = args.get("time") or old_time
+
+            if new_date != old_date:
+                problem = date_problem(new_date)
+                if problem:
+                    return spoken_result(problem)
+            if "party_size" in args and not (1 <= int(args["party_size"] or 0) <= MAX_PARTY_SIZE):
+                return spoken_result(
+                    f"We can seat parties of 1 to {MAX_PARTY_SIZE}. How many will be joining you?")
 
             if new_date != old_date or new_time != old_time:
                 # Check new slot availability
                 avail = get_slot_availability(new_date, new_time)
                 if not avail["available"]:
                     return spoken_result(
-                        f"I'm sorry, {new_time} on {new_date} is not available. "
+                        f"I'm sorry, {spoken_time(new_time)} on {spoken_date(new_date)} is not available. "
                         "Would you like to try a different time?"
                     )
                 # Release old slot and book new
@@ -1052,7 +1253,7 @@ class ReservationAgent(AgentBase):
 
             result = spoken_result(
                 f"Your reservation has been updated: {res['name']}, party of {res['party_size']}, "
-                f"on {res['date']} at {res['time']}. Is there anything else?"
+                f"on {spoken_date(res['date'])} at {spoken_time(res['time'])}. Is there anything else?"
             )
             result.swml_user_event({
                 "type": "reservation_modified",
@@ -1078,6 +1279,18 @@ class ReservationAgent(AgentBase):
                     "Can you provide your phone number or name?"
                 )
 
+            # It gives the table away, so the guest's own words have to ask.
+            turns = latest_turns(raw_data)
+            asked = guest_said(r"\b(cancel|call (it )?off|can'?t make|won'?t make|"
+                               r"not coming|don'?t need|scrap|drop)\b", raw_data)
+            # Or yes to the agent asking whether to cancel it.
+            agreed = turns is not None and "cancel" in turns[1] and \
+                re.search(r"\b(yes|yeah|yep|sure|please|do it|go ahead|correct)\b", turns[0])
+            if not (asked or agreed):
+                return spoken_result(
+                    "cancel_existing_reservation was not run: the guest hasn't asked to cancel. "
+                    "Their reservation is unchanged.")
+
             res = RESERVATIONS[res_id]
             res["status"] = "cancelled"
             release_slot(res["date"], res["time"], res_id)
@@ -1085,7 +1298,7 @@ class ReservationAgent(AgentBase):
             global_data["found_reservation_id"] = None
 
             result = spoken_result(
-                f"Your reservation for {res['name']} on {res['date']} at {res['time']} "
+                f"Your reservation for {res['name']} on {spoken_date(res['date'])} at {spoken_time(res['time'])} "
                 "has been cancelled. Is there anything else I can help with?"
             )
             result.update_global_data(global_data)
@@ -1104,6 +1317,11 @@ class ReservationAgent(AgentBase):
             description="Cancel the current action and return to the main menu."
         )
         def cancel_flow(args: dict, raw_data: dict = None) -> SwaigFunctionResult:
+            # It throws away what has been collected so far.
+            if not guest_said(r"\b(cancel|never ?mind|forget (it|that)|stop|start over|"
+                              r"don'?t want|no thanks|something else|main menu|go back)\b", raw_data):
+                return spoken_result(
+                    "cancel_flow was not run: the guest hasn't asked to stop. Carry on where you were.")
             return (
                 spoken_result(
                     "No problem! Is there anything else I can help you with?"
