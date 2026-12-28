@@ -310,12 +310,14 @@ def setup_swml_handler():
         return
 
     # Build SWML URL with basic auth credentials embedded
-    # Format: https://user:pass@example.com/{agent_name}
+    # Format: https://user:pass@example.com/bobbystable. The path is the agent's
+    # route, not AGENT_NAME: a preview names its handler bobbystable-pr-N but
+    # still serves the agent at /bobbystable.
     if auth_user and auth_pass and "://" in proxy_url:
         scheme, rest = proxy_url.split("://", 1)
-        swml_url = f"{scheme}://{auth_user}:{auth_pass}@{rest}/{agent_name}"
+        swml_url = f"{scheme}://{auth_user}:{auth_pass}@{rest}/bobbystable"
     else:
-        swml_url = f"{proxy_url}/{agent_name}"
+        swml_url = f"{proxy_url}/bobbystable"
 
     # Look for an existing handler by name
     existing = find_existing_handler(client, agent_name)
