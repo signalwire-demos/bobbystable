@@ -31,6 +31,7 @@ import time
 import logging
 import threading
 import warnings
+import json
 import random
 import re
 from datetime import datetime, date as _date, timedelta
@@ -42,7 +43,6 @@ from dotenv import load_dotenv
 # ─────────────────────────────────────────────────────────────────────────────
 from signalwire import AgentBase, AgentServer
 from signalwire.core.function_result import SwaigFunctionResult
-from signalwire.core.semantic_gate import SemanticGate
 from signalwire.rest import RestClient
 from fastapi.responses import JSONResponse
 
@@ -260,14 +260,41 @@ def summary_text(pending):
     return text + " Is this correct?"
 
 
+def read_back_signature(pending):
+    """What a read-back covered, so a later change makes it stale."""
+    return json.dumps({k: pending.get(k) for k in
+                       ("name", "party_size", "date", "time", "phone", "special_requests")},
+                      sort_keys=True)
+
+
+def reservation_read_back(pending, global_data):
+    """Read the reservation back word for word and remember exactly what was
+    read, for confirm_reservation's check."""
+    global_data["read_back_of"] = read_back_signature(pending)
+    return (read_back(summary_text(pending))
+            .update_global_data(global_data)
+            .swml_change_context("confirmation"))
+
+
+# A plain yes to the read-back, and not "yes, but make it eight".
+_YES = r"\b(yes|yeah|yep|yup|ya|sure|correct|right|perfect|good|great|fine|ok|okay|uh-huh|mhm|that works|sounds good|looks good|that's it|confirm|book it|do it|go ahead)\b"
+_NOT_YET = r"\b(no|nope|not|wrong|change|actually|but|wait|instead|make it|different|hold on|hang on|except)\b"
+
+
+def guest_confirmed(raw_data):
+    """Whether the guest's latest turn is a plain yes."""
+    turns = latest_turns(raw_data)
+    if turns is None:
+        return True
+    return bool(re.search(_YES, turns[0])) and not re.search(_NOT_YET, turns[0])
+
+
 def reread_if_complete(pending, global_data):
     """After a change once everything has been collected (special requests
     reached), read the whole reservation back again for a fresh yes, instead
     of asking the next question in the collection order."""
     if "special_requests" in pending and first_missing(pending)[0] is None:
-        return (read_back(summary_text(pending))
-                .update_global_data(global_data)
-                .swml_change_context("confirmation"))
+        return reservation_read_back(pending, global_data)
     return None
 
 
@@ -1029,11 +1056,7 @@ class ReservationAgent(AgentBase):
             if field:
                 return spoken_result(question).update_global_data(global_data)
 
-            return (
-                read_back(summary_text(pending))
-                .swml_change_context("confirmation")
-                .update_global_data(global_data)
-            )
+            return reservation_read_back(pending, global_data)
 
         # ─────────────────────────────────────────────────────────────────────
         # Check Availability
@@ -1113,22 +1136,11 @@ class ReservationAgent(AgentBase):
         @self.tool(
             name="confirm_reservation",
             description="Finalize and confirm the reservation.",
-            # Confirming books the table. A decision model checks, before the
-            # platform runs it, that the guest said yes to the details the
-            # agent read back, not just that the details are filled in.
-            gates=[SemanticGate(
-                "In `conversation`, did the guest's most recent turn say yes "
-                "when the agent had just read back the reservation details and "
-                "asked whether they're correct, or otherwise ask to confirm "
-                "the booking?",
-                threshold=0.8,
-                on_fail=spoken_result(
-                    "confirm_reservation was not run: the guest hasn't agreed to the details."
-                ),
-                true_means="The guest agreed to the read-back or asked to confirm the booking.",
-                false_means="The guest hasn't heard or answered the read-back, asked for a change, or said no.",
-                id="guest_confirmed_details",
-            )],
+            # Confirming books the table. The read-back is spoken word for
+            # word (say), and the platform's semantic gate didn't see it: a
+            # gate here refused "Okay." three times after a read-back. So the
+            # check is in the handler: the last read-back covered exactly
+            # these details, and the guest's answer is a plain yes.
         )
         def confirm_reservation(args: dict, raw_data: dict = None) -> SwaigFunctionResult:
             raw_data = raw_data or {}
@@ -1141,6 +1153,15 @@ class ReservationAgent(AgentBase):
             field, question = first_missing(pending)
             if field:
                 return spoken_result(question).swml_change_context("new_reservation")
+
+            # Only a plain yes to a read-back of exactly these details.
+            if global_data.get("read_back_of") != read_back_signature(pending):
+                return reservation_read_back(pending, global_data)
+            if not guest_confirmed(raw_data):
+                return spoken_result(
+                    "confirm_reservation was not run: the guest hasn't said yes to the read-back. "
+                    "If they asked for a change, make it with the matching set_ function; "
+                    "otherwise answer them and ask whether the details are correct.")
 
             # Check availability one more time
             avail = get_slot_availability(pending["date"], pending["time"])
@@ -1178,6 +1199,7 @@ class ReservationAgent(AgentBase):
 
             # Clear pending reservation
             global_data["pending_reservation"] = {}
+            global_data["read_back_of"] = None
             global_data["last_reservation_id"] = confirmation_number
 
             # Use say_digits for TTS-friendly pronunciation
@@ -1216,6 +1238,15 @@ class ReservationAgent(AgentBase):
                     "name": {
                         "type": "string",
                         "description": "Name to search"
+                    },
+                    "date": {
+                        "type": "string",
+                        "description": "To pick one of several matches: the reservation's date (YYYY-MM-DD)"
+                    },
+                    "time": {
+                        "type": "string",
+                        "description": "To pick one of several matches: the reservation's time slot",
+                        "enum": TIME_SLOTS
                     }
                 },
                 "required": []
@@ -1266,14 +1297,34 @@ class ReservationAgent(AgentBase):
                     .update_global_data(global_data)
                 )
 
+            # Several: narrow by the date or time the guest named ("the 8 PM
+            # one"). Asking for "more details" with no way to take them left
+            # the call unable to reach the reservation.
+            narrowed = [r for r in matches
+                        if (not args.get("date") or r["date"] == args["date"])
+                        and (not args.get("time") or r["time"] == args["time"])]
+            if (args.get("date") or args.get("time")) and len(narrowed) == 1:
+                res = narrowed[0]
+                global_data["found_reservation_id"] = res["id"]
+                return (
+                    spoken_result(
+                        f"I found your reservation: {res['name']}, party of {res['party_size']}, "
+                        f"on {spoken_date(res['date'])} at {spoken_time(res['time'])}. "
+                        "Would you like to modify or cancel this reservation?"
+                    )
+                    .swml_change_context("manage")
+                    .update_global_data(global_data)
+                )
+            if narrowed:
+                matches = narrowed
+
             # Multiple matches
             res_list = "; ".join(
                 f"{r['name']} on {spoken_date(r['date'])} at {spoken_time(r['time'])}"
                 for r in matches[:3]
             )
             return spoken_result(
-                f"I found multiple reservations: {res_list}. "
-                "Could you provide more details to help me find the right one?"
+                f"I found {len(matches)} reservations: {res_list}. Which one do you mean?"
             )
 
         # ─────────────────────────────────────────────────────────────────────
