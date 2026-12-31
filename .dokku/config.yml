@@ -40,6 +40,7 @@ scale:
 custom_domains:
   - www.bobbystable.ai
   - bobbystable.ai
+  - bobbystable.signalwire.me
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Environment-Specific Overrides
